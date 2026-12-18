@@ -15,6 +15,7 @@ const piRoot = process.env.PI_PACKAGE_DIR || resolve(dirname(realpathSync(
 const { loadExtensions } = await import(pathToFileURL(resolve(piRoot, "dist/core/extensions/loader.js")));
 const requirePi = createRequire(resolve(piRoot, "package.json"));
 const { visibleWidth } = await import(pathToFileURL(requirePi.resolve("@earendil-works/pi-tui")));
+const liveWindowLines = 8;
 const extensionPath = fileURLToPath(new URL("../extensions/minimal-mode.ts", import.meta.url));
 const { ToolExecutionComponent } = await import(pathToFileURL(resolve(piRoot, "dist/modes/interactive/components/tool-execution.js")));
 const { AssistantMessageComponent } = await import(pathToFileURL(resolve(piRoot, "dist/modes/interactive/components/assistant-message.js")));
@@ -600,22 +601,83 @@ test("mini renders Thinking independently of Zentui, preserving native Markdown 
 		const lines = component.render(width);
 		assert.ok(lines.every((line) => visibleWidth(line) <= width));
 	}
-	const rendered = component.render(80).join("\n");
-	assert.match(rendered, /┆/);
-	assert.equal(rendered.split("Thinking").length - 1, 1);
-	assert.match(rendered, /configuration/);
-	assert.match(rendered, /first finding/);
-	assert.match(rendered, /second finding/);
-	assert.match(rendered, /answer/);
-	assert.match(rendered, /Visible reply/);
+	// Finished reasoning is folded to its heading; Ctrl+O unfolds the native body.
+	const folded = component.render(80).join("\n");
+	assert.match(folded, /┆ Thinking ▸/);
+	assert.doesNotMatch(folded, /configuration|first finding/);
+	run.setExpanded(true);
+	const full = new AssistantMessageComponent(message, false, getMarkdownTheme(), run.hiddenThinkingLabel, 1, run.transformers).render(80).join("\n");;
+	for (const width of [24, 40, 80]) {
+		const lines = new AssistantMessageComponent(message, false, getMarkdownTheme(), run.hiddenThinkingLabel, 1, run.transformers).render(width);
+		assert.ok(lines.every((line) => visibleWidth(line) <= width));
+	}
+	assert.match(full, /┆/);
+	assert.equal(full.split("Thinking").length - 1, 1);
+	assert.match(full, /configuration/);
+	assert.match(full, /first finding/);
+	assert.match(full, /second finding/);
+	assert.match(full, /answer/);
+	assert.match(full, /Visible reply/);
 	assert.deepEqual(message, original, "presentation must never rewrite model messages");
+	run.setExpanded(false);
 	component.setHideThinkingBlock(true);
 	const collapsed = component.render(80).join("\n");
 	assert.match(collapsed, /┆ Thinking ▸/);
 	assert.doesNotMatch(collapsed, /first finding/);
 	component.setHideThinkingBlock(false);
-	assert.match(component.render(80).join("\n"), /first finding/);
-	if (process.env.PI_LAYOUT_PREVIEW === "1") console.log(`\nMini-owned thinking:\n${rendered}\n\nCollapsed thinking:\n${collapsed}`);
+	assert.doesNotMatch(component.render(80).join("\n"), /first finding/);
+	if (process.env.PI_LAYOUT_PREVIEW === "1") console.log(`\nFolded thinking:\n${folded}\n\nCtrl+O thinking:\n${full}\n\nHidden thinking:\n${collapsed}`);
+});
+
+test("live reasoning shows only its newest lines and folds when the step moves on", async (t) => {
+	const run = await setup(t);
+	await start(run);
+	t.mock.timers.tick(3000);
+	await thinking(run, Array.from({ length: 40 }, (_, i) => `step ${i + 1}`).join("\n\n"));
+	const live = run.transformers[0]("```js\nconst a = 1;\n```\n\n" + Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join("\n"), { messageType: "assistant-thinking", isStreaming: true, availableWidth: 80 });
+	const rows = live.split("\n");
+	assert.match(rows[0], /┆ Thinking ▾ .*reasoning · 3s/);
+	assert.match(live, /⋯/, "cut content is marked");
+	assert.match(live, /line 40/);
+	assert.doesNotMatch(live, /line 3\b|line 12\b/);
+	assert.ok(rows.length <= liveWindowLines + 4, `live window stays small (${rows.length} lines)`);
+	// The cut must never leave a half-open fence behind.
+	const fenced = run.transformers[0]("```py\nx = 1\ny = 2\nz = 3\n", { messageType: "assistant-thinking", isStreaming: true, availableWidth: 80 });
+	assert.match(fenced, /> ```py/);
+	assert.equal(fenced.split("```").length - 1, 2);
+	await run.tool("after-reasoning", "下一步");
+	const settled = run.transformers[0]("line 1\nline 2", { messageType: "assistant-thinking", isStreaming: true, availableWidth: 80 });
+	assert.equal(settled.split("\n").length, 1, "folded to the heading alone");
+	assert.match(settled, /┆ Thinking ▸/);
+	assert.doesNotMatch(settled, /line 1/);
+	if (process.env.PI_LAYOUT_PREVIEW === "1") console.log(`\nLive reasoning window:\n${live}\n\nFenced tail:\n${fenced}`);
+});
+
+test("a running call shows its input and streamed output, then folds them away", async (t) => {
+	const run = await setup(t);
+	await start(run);
+	const row = await run.tool("cmd", "安装依赖", "bash");
+	assert.match(row.render(), /└─ … 安装依赖/);
+	assert.match(row.render(), /path: README\.md/, "a running call shows its input under its row");
+	await run.emit("message_update", {
+		message: { role: "assistant", content: [{ type: "toolCall", id: "cmd", name: "bash", arguments: { command: "npm install", description: "安装依赖" } }] },
+		assistantMessageEvent: { type: "toolcall_delta" },
+	});
+	const definition = { ...run.extension.tools.get("bash").definition, ...run.renderers("bash") };
+	const shell = new ToolExecutionComponent("bash", "cmd", { command: "npm install", description: "安装依赖" }, { outputPad: 1, showImages: false }, definition, run.ui, dirname(extensionPath));
+	shell.updateResult({ content: [{ type: "text", text: ["a", "b", "c", "d", "e", "f", "g", "h", "newest"].join("\n") }], isError: false }, true);
+	const running = stripVTControlCharacters(shell.render(80).join("\n"));
+	assert.match(running, /npm install/);
+	assert.match(running, /newest/);
+	assert.doesNotMatch(running, /\ba\b/, "older output scrolls out of the window");
+	assert.match(running, /…/);
+	assert.ok(shell.render(80).length <= liveWindowLines + 4, `window stays small (${shell.render(80).length} lines)`);
+	shell.updateResult({ content: [{ type: "text", text: "added 1 package" }], isError: false });
+	await run.emit("tool_execution_end", { toolCallId: "cmd", toolName: "bash", isError: false });
+	const done = stripVTControlCharacters(shell.render(80).join("\n"));
+	assert.doesNotMatch(done, /npm install|newest|added 1 package/);
+	assert.match(done, /✓ 安装依赖/);
+	if (process.env.PI_LAYOUT_PREVIEW === "1") console.log(`\nRunning bash:\n${running}\n\nFinished bash:\n${done}`);
 });
 
 test("thinking formatting never changes normal text or manufactures content for empty blocks", async (t) => {

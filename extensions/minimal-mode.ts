@@ -3,6 +3,9 @@
  * Calls share one collapsible tree; its current step animates in place.
  * Errors and warnings stay under their owning node instead of separate blocks.
  * Thinking uses the same activity heading through Pi's display-only Markdown API.
+ * While a step is live, its heading stays open on a window of actual content
+ * (the newest reasoning, a running call's input and streamed output); once the
+ * step finishes the window folds back to the heading. Ctrl+O shows everything.
  * Editor and footer styling remain outside this extension.
  *
  * The calling model supplies an optional per-call description, displayed as
@@ -231,6 +234,8 @@ type Operation = {
 	args: Record<string, unknown>;
 	status: "pending" | "running" | "ok" | "error" | "cancelled";
 	startedAt?: number;
+	/** Newest streamed output of a running call, shown until the result settles. */
+	partial?: string;
 	/** Collapsed error/warning content belongs to this node, not a second block. */
 	notices?: Component;
 };
@@ -243,10 +248,53 @@ type ExecutionGroup = {
 const groupedTools = new Set(["read", "bash", "edit", "write", "find", "grep", "ls", "codemode"]);
 const scanFrames = ["▰▱▱", "▱▰▱", "▱▱▰", "▱▰▱"];
 const animationIntervalMs = 120;
+/** Lines of live content kept under a running heading. */
+const liveWindowLines = 8;
+const liveInputLines = 4;
 
 function operationTitle(call: Operation): string {
 	return oneLine(call.args.description) || (call.name === "codemode" ? codemodeTitle(call.args.code) : "")
 		|| fallbackTitle(call.args);
+}
+
+/**
+ * Newest lines of a Markdown body, kept renderable when the cut lands inside a
+ * fenced block: reopen the block the window starts in and close one still open.
+ */
+function markdownTail(markdown: string, limit: number): string[] {
+	const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+	const fence = /^\s{0,3}(`{3,}|~{3,})/;
+	let open: string | undefined;
+	const outside: (string | undefined)[] = [];
+	for (const line of lines) {
+		outside.push(open);
+		const match = fence.exec(line);
+		if (match) open = open === undefined ? line : undefined;
+	}
+	let end = lines.length;
+	while (end > 0 && !lines[end - 1].trim()) end--;
+	const start = Math.max(0, end - limit);
+	const window = [ ...(start > 0 || outside[start] ? ["⋯"] : []), ...(outside[start] ? [outside[start]] : []), ...lines.slice(start, end) ];
+	if (open !== undefined) window.push(fence.exec(open)![1]);
+	return window;
+}
+
+/** What a running call is doing: its input, then the newest streamed output. */
+function livePreview(call: Operation, width: number, theme: Theme): string[] {
+	const input = call.args;
+	const source = typeof input.command === "string" ? input.command : typeof input.code === "string" ? input.code : formatArguments(input);
+	const inputLines = source.split("\n");
+	const rows = inputLines.length > liveInputLines
+		? [...inputLines.slice(0, liveInputLines - 1), "…"] : inputLines;
+	const output = (call.partial ?? "").split("\n");
+	while (output.length && !output.at(-1)!.trim()) output.pop();
+	const budget = liveWindowLines - rows.length;
+	const tail = budget > 0 ? output.slice(-budget) : [];
+	if (tail.length < output.length) rows.push("…");
+	rows.push(...tail);
+	return rows
+		.filter((line) => line.trim())
+		.map((line) => truncateToWidth(theme.fg("muted", stripVTControlCharacters(line)), Math.max(1, width)));
 }
 
 function compactComponent(render: (width: number) => string[]): Component {
@@ -285,13 +333,17 @@ function createExecutionLayout(pi: ExtensionAPI) {
 	pi.registerMarkdownTransformer((markdown, context) => {
 		if (!enabled || context.messageType !== "assistant-thinking" || !markdown.trim()) return markdown;
 		const live = active && context.isStreaming && streamingThinking && !current?.calls.length;
-		const suffix = live ? `▾ ${scan()} reasoning · ${elapsed()}` : "▾";
+		const detail = Boolean(ui?.getToolsExpanded());
+		const suffix = live ? `▾ ${scan()} reasoning · ${elapsed()}` : detail ? "▾" : "▸";
 		const heading = ui ? activityHeading("Thinking", suffix, ui.theme) : `┆ **Thinking** ${suffix}`;
+		// Live reasoning shows its newest lines; finished reasoning folds to the
+		// heading until Ctrl+O asks for the complete native body.
+		const body = detail ? markdown.replace(/\r\n/g, "\n").split("\n") : live ? markdownTail(markdown, liveWindowLines) : [];
+		if (!body.length) return heading;
 		// A blockquote keeps native Markdown, fences, lists and wrapping intact.
 		// This decorates only provider-supplied thinking: no injected messages,
 		// persisted placeholders, private component patches or bottom widgets.
-		const body = markdown.replace(/\r\n/g, "\n").split("\n").map((line) => `> ${line}`).join("\n");
-		return `${heading}\n\n${body}`;
+		return `${heading}\n\n${body.map((line) => `> ${line}`).join("\n")}`;
 	}, { messageTypes: ["assistant-thinking"] });
 
 	// Streaming updates repeat prior blocks, and execution_start repeats the
@@ -421,6 +473,9 @@ function createExecutionLayout(pi: ExtensionAPI) {
 			const label = theme.fg(call.status === "error" ? "error" : "muted", `${icon} ${operationTitle(call)}`);
 			rows.push(truncateToWidth(`${" ".repeat(pad)}${branch}${label}`, width));
 			const continuation = `${" ".repeat(pad)}${theme.fg("accent", last ? "   " : "│  ")}`;
+		if (live && call.status === "running") {
+			for (const line of livePreview(call, width - pad - 3, theme)) rows.push(truncateToWidth(`${continuation}${line}`, width));
+		}
 			for (const line of notices) rows.push(truncateToWidth(`${continuation}${line}`, width));
 		}
 		return rows;
@@ -505,6 +560,7 @@ function createExecutionLayout(pi: ExtensionAPI) {
 	});
 	function settle({ call, group }: { call: Operation; group: ExecutionGroup }, isError: boolean): void {
 		call.status = isError ? "error" : "ok";
+		call.partial = undefined;
 		if (executing.has(group) && !group.calls.some((item) => item.status === "running")) executing.delete(group);
 		if (group.status === "running" && !group.calls.some((item) => item.status === "running" || item.status === "pending")) {
 			group.status = "completed";
@@ -591,6 +647,10 @@ function createExecutionLayout(pi: ExtensionAPI) {
 				if (!operation) {
 					return native?.renderResult?.(result, options, theme, { ...context, lastComponent: undefined }) ?? empty();
 				}
+				// Tools that stream partial output (bash) keep its newest lines under
+				// the running row; the final result folds that window away.
+				operation.call.partial = options.isPartial
+					? result.content.filter((item) => item.type === "text").map((item) => item.text).join("\n") : undefined;
 				// Reuse the minimal renderers' error parsing and important warnings,
 				// but attach them to the shared tree instead of a separate result row.
 				operation.call.notices = native?.renderResult?.(result, { ...options, expanded: false }, theme, {
